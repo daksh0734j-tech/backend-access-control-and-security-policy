@@ -1,0 +1,202 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef enum {
+    ROLE_GUEST = 0,
+    ROLE_USER,
+    ROLE_MODERATOR,
+    ROLE_ADMIN
+} Role;
+
+typedef enum {
+    DECISION_ALLOW = 0,
+    DECISION_DENY,
+    DECISION_CHALLENGE_MFA,
+    DECISION_RATE_LIMITED
+} Decision;
+
+typedef struct {
+    Role role;
+    bool email_verified;
+    bool mfa_enabled;
+    bool mfa_verified_this_session;
+    bool ip_in_allowlist;
+    bool ip_is_tor_or_proxy;
+    bool account_suspended;
+    int failed_logins_last_hour;
+    int requests_last_minute;
+    int risk_score;          // 0 (safe) to 100 (high risk)
+    int resource_sensitivity; // 1 (public) to 5 (critical)
+    bool is_write_operation;
+    bool maintenance_window;
+} RequestContext;
+
+typedef struct {
+    Decision decision;
+    const char *reason;
+    int retry_after_seconds;
+} PolicyResult;
+
+static bool is_valid_context(const RequestContext *ctx) {
+    if (ctx == NULL) {
+        return false;
+    }
+    if (ctx->risk_score < 0 || ctx->risk_score > 100) {
+        return false;
+    }
+    if (ctx->resource_sensitivity < 1 || ctx->resource_sensitivity > 5) {
+        return false;
+    }
+    if (ctx->failed_logins_last_hour < 0 || ctx->requests_last_minute < 0) {
+        return false;
+    }
+    return true;
+}
+
+static int rate_limit_for_role(Role role, bool allowlisted) {
+    int base_limit = 30;
+    if (role == ROLE_GUEST) {
+        base_limit = 15;
+    } else if (role == ROLE_USER) {
+        base_limit = 120;
+    } else if (role == ROLE_MODERATOR) {
+        base_limit = 300;
+    } else if (role == ROLE_ADMIN) {
+        base_limit = 600;
+    }
+
+    if (allowlisted) {
+        return base_limit * 2;
+    }
+    return base_limit;
+}
+
+PolicyResult evaluate_policy(const RequestContext *ctx) {
+    PolicyResult out = {DECISION_DENY, "uninitialized", 0};
+
+    /* 1. Guard clause: reject malformed inputs before policy evaluation */
+    if (!is_valid_context(ctx)) {
+        out.decision = DECISION_DENY;
+        out.reason = "invalid_request_context";
+        return out;
+    }
+
+    /* 2. Hard blocks (order matters: suspension & brute-force trump everything) */
+    if (ctx->account_suspended) {
+        out.decision = DECISION_DENY;
+        out.reason = "account_suspended";
+        return out;
+    } else if (ctx->failed_logins_last_hour >= 10 && !ctx->ip_in_allowlist) {
+        out.decision = DECISION_DENY;
+        out.reason = "brute_force_lockout";
+        out.retry_after_seconds = 900;
+        return out;
+    }
+
+    /* 3. Maintenance window handling */
+    if (ctx->maintenance_window) {
+        if (ctx->role == ROLE_ADMIN && ctx->ip_in_allowlist) {
+            /* Allowed to proceed to security checks below */
+        } else if (ctx->role == ROLE_ADMIN && !ctx->ip_in_allowlist) {
+            out.decision = DECISION_DENY;
+            out.reason = "maintenance_requires_allowlisted_ip";
+            return out;
+        } else {
+            out.decision = DECISION_DENY;
+            out.reason = "service_in_maintenance";
+            out.retry_after_seconds = 300;
+            return out;
+        }
+    }
+
+    /* 4. Per-role rate limiting */
+    int limit = rate_limit_for_role(ctx->role, ctx->ip_in_allowlist);
+    if (ctx->requests_last_minute > limit) {
+        out.decision = DECISION_RATE_LIMITED;
+        out.reason = "rate_limit_exceeded";
+        out.retry_after_seconds = 60;
+        return out;
+    }
+
+    /* 5. Role + sensitivity + risk matrix */
+    if (ctx->role == ROLE_GUEST) {
+        if (ctx->is_write_operation || ctx->resource_sensitivity >= 2) {
+            out.decision = DECISION_DENY;
+            out.reason = "guest_insufficient_privileges";
+        } else if (ctx->ip_is_tor_or_proxy && ctx->risk_score >= 50) {
+            out.decision = DECISION_DENY;
+            out.reason = "guest_high_risk_proxy";
+        } else {
+            out.decision = DECISION_ALLOW;
+            out.reason = "guest_public_read_allowed";
+        }
+        return out;
+    } else if (!ctx->email_verified && ctx->resource_sensitivity >= 3) {
+        out.decision = DECISION_DENY;
+        out.reason = "email_verification_required";
+        return out;
+    }
+
+    /* 6. Step-up MFA & high-risk gating for authenticated users */
+    bool requires_fresh_mfa =
+        (ctx->resource_sensitivity >= 4) ||
+        (ctx->is_write_operation && ctx->resource_sensitivity >= 3) ||
+        (ctx->role == ROLE_ADMIN && ctx->ip_is_tor_or_proxy) ||
+        (ctx->risk_score >= 70 && !ctx->ip_in_allowlist);
+
+    if (requires_fresh_mfa) {
+        if (!ctx->mfa_enabled) {
+            out.decision = DECISION_DENY;
+            out.reason = "mfa_enrollment_required";
+            return out;
+        } else if (!ctx->mfa_verified_this_session) {
+            out.decision = DECISION_CHALLENGE_MFA;
+            out.reason = "step_up_mfa_required";
+            return out;
+        }
+    }
+
+    /* 7. Final risk & proxy check */
+    if (ctx->risk_score >= 85 && !ctx->ip_in_allowlist) {
+        out.decision = DECISION_DENY;
+        out.reason = "risk_score_too_high";
+        return out;
+    } else if (ctx->ip_is_tor_or_proxy && ctx->is_write_operation && ctx->role != ROLE_ADMIN) {
+        out.decision = DECISION_CHALLENGE_MFA;
+        out.reason = "proxy_write_verification";
+        return out;
+    }
+
+    out.decision = DECISION_ALLOW;
+    out.reason = "policy_satisfied";
+    return out;
+}
+
+static const char *decision_name(Decision d) {
+    switch (d) {
+        case DECISION_ALLOW:         return "ALLOW";
+        case DECISION_DENY:          return "DENY";
+        case DECISION_CHALLENGE_MFA: return "CHALLENGE_MFA";
+        case DECISION_RATE_LIMITED:  return "RATE_LIMITED";
+        default:                     return "UNKNOWN";
+    }
+}
+
+int main(void) {
+    RequestContext cases[] = {
+        {ROLE_GUEST, true, false, false, false, false, false, 0, 5, 10, 1, false, false},
+        {ROLE_USER, true, true, false, false, true, false, 1, 20, 75, 3, true, false},
+        {ROLE_ADMIN, true, true, true, false, true, false, 0, 50, 40, 5, true, true},
+        {ROLE_MODERATOR, false, true, true, false, false, false, 0, 10, 20, 4, false, false},
+        {ROLE_USER, true, true, true, true, false, true, 12, 5, 95, 2, false, false}
+    };
+
+    size_t count = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < count; i++) {
+        PolicyResult res = evaluate_policy(&cases[i]);
+        printf("Case %zu -> %-13s (reason=%s, retry_after=%ds)\n",
+               i + 1, decision_name(res.decision), res.reason, res.retry_after_seconds);
+    }
+    return 0;
+}
